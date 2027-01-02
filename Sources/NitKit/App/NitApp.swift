@@ -107,6 +107,7 @@ private struct MenuBarContent: View {
     var body: some View {
         MenuBarView(
             permissions: controller.permissions,
+            updater: controller.updater,
             liveSession: controller.liveSession,
             recentSessions: controller.recentSessions,
             transcribingSessionIDs: controller.transcribingSessionIDs,

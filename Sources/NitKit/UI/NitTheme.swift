@@ -226,6 +226,21 @@ struct QuietBadge: View {
     }
 }
 
+/// As wide as it is given.
+struct DownloadTrack: View {
+    let fraction: Double
+
+    var body: some View {
+        GeometryReader { track in
+            Capsule().fill(NitTheme.ink.opacity(0.11))
+            Capsule().fill(NitTheme.ink.opacity(0.62)).frame(width: max(4, track.size.width * fraction))
+        }
+        .frame(height: 4)
+        .accessibilityElement()
+        .accessibilityLabel("\(Int(fraction * 100)) percent")
+    }
+}
+
 struct ElapsedTime: View {
     let startedAt: Date
 

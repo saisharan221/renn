@@ -258,6 +258,7 @@ import Testing
             // Finishing the guide saves over it. The next launch must not take that for the user's choices.
             var recovered = store.load()
             #expect(!recovered.sendScreenshotsToCloudLLM && recovered.keepsTranscriptionLocal && recovered.keepsWritingOnDevice)
+            #expect(!recovered.autoCheckForUpdates)
             recovered.hasCompletedOnboarding = true
             try store.save(recovered)
             PinpointMigration.migrateSettings(from: old, to: new)

@@ -675,8 +675,8 @@ private struct SpeechModelRow: View {
     @ViewBuilder
     private var indicator: some View {
         switch model.status {
-        case .notDownloaded: DownloadTrack(fraction: 0)
-        case .downloading(let fraction): DownloadTrack(fraction: fraction)
+        case .notDownloaded: DownloadTrack(fraction: 0).frame(width: 96)
+        case .downloading(let fraction): DownloadTrack(fraction: fraction).frame(width: 96)
         case .loading: ProgressView().controlSize(.small).scaleEffect(0.8)
         case .ready:
             Image(systemName: "checkmark.circle.fill")
@@ -684,22 +684,5 @@ private struct SpeechModelRow: View {
                 .foregroundStyle(NitTheme.success)
         case .failed: EmptyView()
         }
-    }
-}
-
-private struct DownloadTrack: View {
-    private static let width: CGFloat = 96
-
-    let fraction: Double
-
-    var body: some View {
-        Capsule()
-            .fill(NitTheme.ink.opacity(0.11))
-            .overlay(alignment: .leading) {
-                Capsule().fill(NitTheme.ink.opacity(0.62)).frame(width: max(4, Self.width * fraction))
-            }
-            .frame(width: Self.width, height: 4)
-            .accessibilityElement()
-            .accessibilityLabel("\(Int(fraction * 100)) percent")
     }
 }

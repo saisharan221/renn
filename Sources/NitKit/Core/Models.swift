@@ -1071,6 +1071,10 @@ public struct NitSettings: Codable, Equatable, Sendable {
     public var hasCompletedOnboarding = false
     /// `AgentApp` raw values the user disconnected. Renn never connects these again on its own.
     public var disconnectedAgentApps: Set<String> = []
+    /// Ask GitHub once a day whether there is a newer Renn. Installing one always takes a click.
+    public var autoCheckForUpdates = true
+    /// The version the user didn't want to hear about. A newer one is offered again.
+    public var dismissedUpdateVersion: String?
 
     public init() {}
 
@@ -1121,6 +1125,8 @@ public struct NitSettings: Codable, Equatable, Sendable {
             ?? defaults.hasCompletedOnboarding
         disconnectedAgentApps = try values.decodeIfPresent(Set<String>.self, forKey: .disconnectedAgentApps)
             ?? defaults.disconnectedAgentApps
+        autoCheckForUpdates = try values.decodeIfPresent(Bool.self, forKey: .autoCheckForUpdates) ?? defaults.autoCheckForUpdates
+        dismissedUpdateVersion = try values.decodeIfPresent(String.self, forKey: .dismissedUpdateVersion)
     }
 
     /// The service already used for speech, while tickets are still written on this Mac.

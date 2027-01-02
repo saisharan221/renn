@@ -43,6 +43,7 @@ public struct SettingsStore {
         settings.webBridgeEnabled = raw["webBridgeEnabled"] as? Bool ?? false
         settings.keepsTranscriptionLocal = raw["keepsTranscriptionLocal"] as? Bool ?? true
         settings.keepsWritingOnDevice = raw["keepsWritingOnDevice"] as? Bool ?? true
+        settings.autoCheckForUpdates = raw["autoCheckForUpdates"] as? Bool ?? false
         settings.disconnectedAgentApps = Set((raw["disconnectedAgentApps"] as? [Any] ?? []).compactMap { $0 as? String })
         return settings
     }

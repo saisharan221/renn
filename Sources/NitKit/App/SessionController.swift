@@ -33,6 +33,7 @@ struct SessionEnvironment {
     var cloudKey: (@Sendable (CloudAPI) -> KeychainRead)?
     var cloudSession = CloudSpeechClient.ephemeralSession
     var agentConnector = AgentConnector.forCurrentUser()
+    var updates = UpdateEnvironment()
 }
 
 /// Runs a QA session end to end. Everything the user can do from a hotkey, the HUD, the menubar or a window goes
@@ -71,6 +72,15 @@ public final class SessionController: ObservableObject {
     let review = SessionReviewWindowController()
     let copyToast = CopyToastController()
     let agents: AgentConnections
+    private(set) lazy var updater = AppUpdater(
+        settingsStore: settingsStore, environment: environment.updates,
+        host: UpdateHost(
+            obstacle: { [weak self] in self?.updateObstacle },
+            prepare: { [weak self] in try await self?.prepareToUpdate() },
+            resume: { [weak self] in self?.stayOpen() },
+            didReplace: { [weak self] in self?.isReplaced = true }
+        )
+    )
     private let settingsWindow = SettingsWindowController()
     private let onboardingWindow = OnboardingWindowController()
     private lazy var hud = FloatingHUDController(
@@ -119,6 +129,8 @@ public final class SessionController: ObservableObject {
     /// Bumped when a session starts or starts ending. A pin flow from an older generation never presents or discards.
     private var sessionGeneration = 0
     private var isQuitting = false
+    /// An update has taken this copy's place on disk, after everything was saved. Nothing may keep it open any more.
+    private var isReplaced = false
     /// Ending and quitting share one finalization, so Quit waits for an End already under way.
     private let finalization = FinalizationGate()
     /// Freezing the screen and drawing on it; over as soon as the user is done, when the app is theirs again.
@@ -207,6 +219,7 @@ public final class SessionController: ObservableObject {
         hud.shortcuts = shortcuts
         preloadWhisper()
         agents.connectDetected()
+        updater.start()
         voice.$isRecording.sink { [weak self] isRecording in
             guard let self else { return }
             if isRecording { fetchWhisperIfNeeded() }
@@ -251,6 +264,36 @@ public final class SessionController: ObservableObject {
     /// the user would rather stay than lose edits that couldn't be saved.
     @discardableResult
     public func prepareToQuit() async -> Bool {
+        if isReplaced {
+            // Typed in the blink since. Without asking anything, or waiting for a disk that doesn't answer.
+            await Task { _ = await review.model?.finishEditing() }.value(within: .seconds(5))
+            return true
+        }
+        guard await finishWork() else { return false }
+        await updater.stop()
+        return true
+    }
+
+    /// Why Renn can't be replaced right now, for display.
+    private var updateObstacle: String? {
+        if liveSession != nil || isTransitioning { return "Finish your recording before updating." }
+        if !transcribingSessionIDs.isEmpty { return "Your last recording is still being transcribed. Update once it’s done." }
+        return isShipping ? "Your issues are still being sent. Update once they’re filed." : nil
+    }
+
+    /// The same as for quitting, except that nothing under way is cut short for it.
+    private func prepareToUpdate() async throws {
+        if let updateObstacle { throw UpdateError(updateObstacle) }
+        guard await finishWork() else { throw UpdateError("Save your edits in Review before updating.") }
+    }
+
+    /// Quitting was called off.
+    private func stayOpen() {
+        isQuitting = false
+        applyHotKeys()
+    }
+
+    private func finishWork() async -> Bool {
         isQuitting = true
         review.model?.cancelPolishing()
         cutOffCapture()
@@ -263,13 +306,13 @@ public final class SessionController: ObservableObject {
             return false
         }
         await finishTranscriptions()
+        // A Disconnect cut short would leave the app connected.
+        await agents.finishChanges()
         // Typed while the last words were being read.
         guard await review.finishEditing() else {
             isQuitting = false
             return false
         }
-        // A Disconnect cut short would leave the app connected.
-        await agents.finishChanges()
         hotKeys.unregisterAll()
         return true
     }
@@ -1339,6 +1382,7 @@ public final class SessionController: ObservableObject {
             actions: SettingsActions(
                 keychain: keychain,
                 connections: agents,
+                updater: updater,
                 recordsVideo: $recordsVideo.dropFirst().eraseToAnyPublisher(),
                 onSaveSettings: { [weak self] in try self?.applySettings($0) },
                 onRecordingShortcut: { [weak self] isRecording in
@@ -1424,6 +1468,8 @@ public final class SessionController: ObservableObject {
         settings.hasCompletedOnboarding = settings.hasCompletedOnboarding || settingsStore.load().hasCompletedOnboarding
         // Changed by Connect and Disconnect, which don't go through the window's copy either.
         settings.disconnectedAgentApps = settingsStore.load().disconnectedAgentApps
+        // Changed by the menubar's card, too.
+        settings.dismissedUpdateVersion = settingsStore.load().dismissedUpdateVersion
         let isGitHubMoved = settings.githubRepo != settingsStore.load().githubRepo
         try settingsStore.save(settings)
         recordsVideo = settings.recordSessionVideo

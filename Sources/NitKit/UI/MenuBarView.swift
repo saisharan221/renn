@@ -23,6 +23,7 @@ public struct MenuBarView: View {
 
     @Environment(\.menuBarMaxHeight) private var maxHeight
     @ObservedObject private var permissions: PermissionsManager
+    private let updater: AppUpdater
     private let liveSession: LiveSessionStatus?
     private let recentSessions: [SessionSummary]
     private let transcribingSessionIDs: Set<String>
@@ -47,8 +48,9 @@ public struct MenuBarView: View {
     ///   - recordsVideo: Shown while idle, for the next session.
     ///   - onPinIssue: Also the idle "Quick Pin".
     ///   - onCopyBrief: The value is whether the brief reached the clipboard; only then is "Copied" shown.
-    public init(
+    init(
         permissions: PermissionsManager,
+        updater: AppUpdater,
         liveSession: LiveSessionStatus?,
         recentSessions: [SessionSummary],
         transcribingSessionIDs: Set<String> = [],
@@ -66,6 +68,7 @@ public struct MenuBarView: View {
         onQuit: @escaping () -> Void
     ) {
         self.permissions = permissions
+        self.updater = updater
         self.liveSession = liveSession
         self.recentSessions = recentSessions
         self.transcribingSessionIDs = transcribingSessionIDs
@@ -111,6 +114,7 @@ public struct MenuBarView: View {
                     primaryActions
                     if liveSession == nil { videoToggle }
                 }
+                if liveSession == nil { UpdateCard(updater: updater) }
                 if let errorMessage {
                     InlineError(message: errorMessage)
                 }

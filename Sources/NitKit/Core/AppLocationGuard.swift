@@ -20,13 +20,27 @@ enum AppLocationGuard {
         isReadOnly: (URL) -> Bool = isOnReadOnlyVolume
     ) -> TemporaryLocation? {
         let path = bundle.standardizedFileURL.pathComponents
-        let isBuild = path.contains { $0.hasPrefix(".build") || $0 == "DerivedData" }
-        guard bundle.pathExtension == "app", !isBuild else { return nil }
+        guard bundle.pathExtension == "app", !isBuild(bundle) else { return nil }
         if path.contains("AppTranslocation") { return .translocated }
         // An external disk is mounted there too, and an app can stay on that.
         if path.starts(with: ["/", "Volumes"]) { return isReadOnly(bundle) ? .diskImage : nil }
         let downloads = homeURL.appending(path: "Downloads").standardizedFileURL.pathComponents
         return path.starts(with: downloads) ? .downloads : nil
+    }
+
+    private static func isBuild(_ bundle: URL) -> Bool {
+        bundle.standardizedFileURL.pathComponents.contains { $0.hasPrefix(".build") || $0 == "DerivedData" }
+    }
+
+    /// What an update replaces: this copy where the user keeps it, or else the one in Applications.
+    static func updateDestination(
+        for bundle: URL = Bundle.main.bundleURL,
+        homeURL: URL = FileManager.default.homeDirectoryForCurrentUser,
+        isReadOnly: (URL) -> Bool = isOnReadOnlyVolume
+    ) -> URL {
+        let isKept = bundle.pathExtension == "app" && !isBuild(bundle)
+            && temporaryLocation(of: bundle, homeURL: homeURL, isReadOnly: isReadOnly) == nil
+        return isKept ? bundle : installedURL
     }
 
     /// Where Renn itself is in its bundle, whatever that is called: a second download becomes `Renn 2.app`.
@@ -51,11 +65,16 @@ enum AppLocationGuard {
     /// Installs `bundle`, in place of any version at `destination`. Copying takes a while, so that comes first, and nothing
     /// comes between seeing that no other copy is open and the swap. A copy that stays open may be the installed one, and
     /// would be left running without its files, so then nothing is replaced. Any other failure leaves it as it was, too.
+    /// - Parameters:
+    ///   - current: Never asked to quit. When it is the installed copy, it has to quit right after this returns.
+    ///   - beforeReplacing: Once the new version is copied and no other copy is open. Nothing else runs on the main actor
+    ///     between its return and the swap, and throwing calls the swap off.
     @MainActor
     static func move(
         _ bundle: URL, to destination: URL = installedURL, patience: Duration = .seconds(15), files: FileManager = .default,
-        others: () -> [pid_t] = otherCopies,
-        quit: (pid_t) -> Bool = { NSRunningApplication(processIdentifier: $0)?.terminate() ?? false }
+        current: pid_t = getpid(), others: () -> [pid_t] = otherCopies,
+        quit: (pid_t) -> Bool = { NSRunningApplication(processIdentifier: $0)?.terminate() ?? false },
+        beforeReplacing: @MainActor () async throws -> Void = {}
     ) async throws {
         let staging = try files.url(
             for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: destination, create: true
@@ -65,10 +84,17 @@ enum AppLocationGuard {
         try await Task.detached(priority: .userInitiated) { try stage(bundle, at: copy) }.value
 
         let deadline = ContinuousClock.now + patience
-        var asked: Set<pid_t> = []
+        var asked: Set<pid_t> = [], isReady = false
         while true {
-            let open = asked.union(others()).union(apps(runningFrom: destination)).filter(isRunning)
-            if open.isEmpty { break }
+            let open = asked.union(others()).union(apps(runningFrom: destination)).subtracting([current]).filter(isRunning)
+            if open.isEmpty {
+                if isReady { break }
+                try await beforeReplacing()
+                // A copy may have been opened meanwhile.
+                isReady = true
+                continue
+            }
+            isReady = false
             guard ContinuousClock.now < deadline else { throw OtherCopyOpen() }
             // One that is still starting can't be asked yet.
             for process in open.subtracting(asked) where quit(process) { asked.insert(process) }

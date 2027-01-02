@@ -70,6 +70,22 @@ import Testing
         #expect(!AppLocationGuard.isOnReadOnlyVolume(URL(filePath: "/Volumes/\(UUID().uuidString)/Renn.app")))
     }
 
+    @Test(arguments: [
+        ("/Applications/Renn.app", false, "/Applications/Renn.app"),
+        ("/Users/someone/Tools/Renn 2.app", false, "/Users/someone/Tools/Renn 2.app"),
+        ("/Volumes/Work/Applications/Renn.app", false, "/Volumes/Work/Applications/Renn.app"),
+        ("/Volumes/Renn/Renn.app", true, "/Applications/Renn.app"),
+        ("/private/var/folders/a/T/AppTranslocation/B-C/d/Renn.app", true, "/Applications/Renn.app"),
+        ("/Users/someone/Downloads/Renn.app", false, "/Applications/Renn.app"),
+        ("/Users/someone/renn/.build/release/Renn.app", false, "/Applications/Renn.app"),
+        ("/Users/someone/renn/.build/debug", false, "/Applications/Renn.app"),
+    ])
+    func updatesReplaceTheCopyTheUserKeeps(path: String, isReadOnly: Bool, destination: String) {
+        #expect(AppLocationGuard.updateDestination(
+            for: URL(filePath: path, directoryHint: .isDirectory), homeURL: Self.home, isReadOnly: { _ in isReadOnly }
+        ).path == destination)
+    }
+
     /// What AI apps were pointed at before the move, which is often gone by then.
     @Test(arguments: [
         ("/Volumes/\(UUID().uuidString)/Renn.app/Contents/MacOS/Renn", true),
@@ -254,6 +270,42 @@ import Testing
             #expect(late?.isRunning == true && isRefused != isHelper)
             #expect(try version(of: installed) == (isHelper ? "new" : "old"))
             #expect(files.isClean)
+        }
+    }
+
+    /// Updating, Renn is the installed copy itself. It saves its work in between, and another copy may open meanwhile.
+    @MainActor @Test func anInstalledCopyCanReplaceItself() async throws {
+        try await withFolder { folder in
+            let app = try makeApp("Renn.app", in: folder, version: "new")
+            let installed = try makeApp("Applications/Renn.app", in: folder, version: "old")
+            let executable = installed.appending(path: "Contents/MacOS/Renn")
+            try await Task.detached { try compileAppThatStaysOpen(to: executable) }.value
+            let current = try Process.run(executable, arguments: [])
+            defer { current.terminate() }
+            try await Task.sleep(for: .milliseconds(100))
+
+            struct NotNow: Error {}
+            await #expect(throws: NotNow.self) {
+                try await AppLocationGuard.move(
+                    app, to: installed, current: current.processIdentifier, others: { [] }, beforeReplacing: { throw NotNow() }
+                )
+            }
+            #expect(try version(of: installed) == "old")
+
+            var late: Process?, saves = 0
+            try await AppLocationGuard.move(app, to: installed, current: current.processIdentifier, others: { [] }, quit: {
+                #expect($0 == late?.processIdentifier)
+                late?.terminate()
+                return true
+            }, beforeReplacing: {
+                saves += 1
+                #expect(try version(of: installed) == "old")
+                guard late == nil else { return }
+                late = try Process.run(executable, arguments: [])
+                try await Task.sleep(for: .milliseconds(100))
+            })
+            #expect(try version(of: installed) == "new")
+            #expect(saves == 2 && current.isRunning && late?.isRunning == false)
         }
     }
 

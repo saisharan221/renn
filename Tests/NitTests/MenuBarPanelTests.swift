@@ -12,8 +12,11 @@ private final class MenuState: ObservableObject {
     @Published var recordsVideo = true
     var isTrusted = true
     lazy var permissions = PermissionsManager(hasScreenRecording: { [unowned self] in isTrusted }, hasAccessibility: { [unowned self] in isTrusted })
+    let updater: AppUpdater
     /// Called by Start Session.
     var dismiss: () -> Void = {}
+
+    init(updater: AppUpdater = .idle()) { self.updater = updater }
 
     func setRecents(_ count: Int) {
         recents = (0..<count).map {
@@ -26,7 +29,7 @@ private final class MenuState: ObservableObject {
 
     var view: MenuBarView {
         MenuBarView(
-            permissions: permissions, liveSession: live, recentSessions: recents, errorMessage: error,
+            permissions: permissions, updater: updater, liveSession: live, recentSessions: recents, errorMessage: error,
             recordsVideo: Binding { [unowned self] in recordsVideo } set: { [unowned self] in recordsVideo = $0 },
             onStartSession: { [weak self] in self?.dismiss() }, onEndSession: {}, onPinIssue: {}, onOpenReview: { _ in },
             onCopyBrief: { _ in Task { true } }, onDeleteSession: { _ in }, onOpenSettings: {}, onOpenWelcomeGuide: {}, onQuit: {}
@@ -289,13 +292,35 @@ private struct Menu: View {
         #expect(panel.frame.height < idleHeight)
     }
 
+    @Test func theUpdateCardComesAndGoes() async throws {
+        let server = StubbedGitHub.session { _ in .init(body: StubbedGitHub.release("0.2.0")) }
+        let updates = UpdateEnvironment(currentVersion: AppVersion("0.1.0"), session: server)
+        try await withController(SessionEnvironment(updates: updates)) { renn, _, _ in
+            let state = MenuState(updater: renn.updater)
+            let controller = makePanel(state)
+            controller.open(below: Self.anchor, in: Self.visible)
+            defer { controller.close() }
+            let panel = try #require(controller.panel), height = panel.frame.height
+            await state.updater.checkNow().value
+            try await expectFit(controller, state, "available")
+            #expect(panel.frame.height > height)
+
+            state.live = LiveSessionStatus(startedAt: Date())
+            try await expectFit(controller, state, "recording")
+            state.live = nil
+            state.updater.dismiss()
+            try await expectFit(controller, state, "dismissed")
+            #expect(panel.frame.height == height)
+        }
+    }
+
     /// Its next save would otherwise bring back what the menubar just changed.
     @Test func anOpenSettingsWindowFollowsTheMenubar() async throws {
         let changes = PassthroughSubject<Bool, Never>()
         var saved: [Bool] = [], isFollowing = false
         try await withController(SessionEnvironment()) { controller, _, _ in
             let actions = SettingsActions(
-                connections: controller.agents,
+                connections: controller.agents, updater: controller.updater,
                 recordsVideo: changes.handleEvents(receiveSubscription: { _ in isFollowing = true }).eraseToAnyPublisher(),
                 onSaveSettings: { saved.append($0.recordSessionVideo) }, onRecordingShortcut: { _ in }, onSaveLinearKey: { _ in },
                 onClearLinearKey: {}, onResolveKeyStatus: { APIKeyStatus(source: .none) }, onMeasureDiskUsage: { 0 },

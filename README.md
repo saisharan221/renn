@@ -23,7 +23,7 @@ Writing it all down kills your momentum: stop, take a screenshot, type out what 
 
 ### [**Download Renn for Mac (.dmg)**](https://github.com/saisharan221/renn/releases/latest/download/Renn.dmg)
 
-Signed and notarized by Apple · Requires **macOS 14+ on Apple silicon** · [All releases & checksums](https://github.com/saisharan221/renn/releases)
+Signed and notarized by Apple · Requires **macOS 14+ on Apple silicon** · Updates in one click · [All releases & checksums](https://github.com/saisharan221/renn/releases)
 
 </div>
 

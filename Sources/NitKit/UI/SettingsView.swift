@@ -19,6 +19,7 @@ public struct SettingsActions {
     /// Outlives the window, so reopening it can't overtake a change still under way.
     let keychain: KeychainAccounts
     let connections: AgentConnections
+    let updater: AppUpdater
     /// Changes made in the menubar while the window is open.
     let recordsVideo: AnyPublisher<Bool, Never>
     public var onMeasureDiskUsage: @MainActor () async -> Int
@@ -35,6 +36,7 @@ public struct SettingsActions {
     init(
         keychain: KeychainAccounts = KeychainAccounts(),
         connections: AgentConnections,
+        updater: AppUpdater,
         recordsVideo: AnyPublisher<Bool, Never> = Empty().eraseToAnyPublisher(),
         onSaveSettings: @escaping @MainActor (NitSettings) throws -> Void,
         onRecordingShortcut: @escaping @MainActor (Bool) -> Void,
@@ -53,6 +55,7 @@ public struct SettingsActions {
     ) {
         self.keychain = keychain
         self.connections = connections
+        self.updater = updater
         self.recordsVideo = recordsVideo
         self.onSaveSettings = onSaveSettings
         self.onRecordingShortcut = onRecordingShortcut
@@ -277,6 +280,7 @@ public struct SettingsView: View {
             Spacer()
             Button(action: actions.onOpenWelcomeGuide) { Text("Welcome Guide").padding(.horizontal, 12).frame(height: 28) }
                 .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
+            UpdateFooter(updater: actions.updater, checksAutomatically: $settings.autoCheckForUpdates)
         }
         .padding(8)
         .frame(width: 165)
