@@ -208,6 +208,13 @@ import Testing
             other.arguments = ["30"]
             try other.run()
             defer { other.terminate() }
+            // An update doesn't ask, as that could end a recording.
+            let start = ContinuousClock.now
+            await #expect(throws: AppLocationGuard.OtherCopyOpen.self) {
+                try await AppLocationGuard.move(app, to: installed, others: { [other.processIdentifier] }, quit: nil)
+            }
+            #expect(try other.isRunning && version(of: installed) == "old" && ContinuousClock.now - start < .seconds(5))
+
             var stagedWhenAsked: String?, versionWhenAsked: String?
             var isRefused = false
             do {

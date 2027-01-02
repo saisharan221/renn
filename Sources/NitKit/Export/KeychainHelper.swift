@@ -180,12 +180,10 @@ enum GitHubCLI {
 
     @Sendable static func token() -> String? {
         paths.first(where: FileManager.default.isExecutableFile).flatMap {
-            CommandLineTool.output(of: $0, ["auth", "token", "--hostname", "github.com"])
+            output(of: $0, ["auth", "token", "--hostname", "github.com"])
         }
     }
-}
 
-enum CommandLineTool {
     /// What it prints if it succeeds in time. Never goes through a shell.
     static func output(of path: String, _ arguments: [String], within seconds: Double = 3) -> String? {
         let process = Process()

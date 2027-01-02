@@ -344,8 +344,11 @@ extension LiveSessionTests {
             )
             controller.review.model = model
             model.binding(pin.id, \.title, default: "").wrappedValue = "B"
-            var discards = false
-            controller.review.confirmDiscard = { _ in discards }
+            var discards = false, questions = 0
+            controller.review.confirmDiscard = { _ in
+                questions += 1
+                return discards
+            }
             #expect(await controller.prepareToQuit() == false)
             #expect(model.hasUnsavedEdits)
 
@@ -355,7 +358,7 @@ extension LiveSessionTests {
             #expect(controller.liveSession != nil)
             discards = true
             #expect(await controller.prepareToQuit())
-            #expect(controller.liveSession == nil)
+            #expect(controller.liveSession == nil && questions == 2)
         }
     }
 

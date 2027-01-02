@@ -203,8 +203,9 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
             let app = folder.appending(path: "Renn.app")
             try makeApp(at: app, version: "0.2.0")
             #expect(throws: UpdateError.untrustedSignature) { try UpdateSignature.verify(app, is: version, macOS: macOS) }
-            try #require(CommandLineTool.output(of: "/usr/bin/codesign", ["--force", "--sign", "-", app.path], within: 20) != nil)
-            try #require(CommandLineTool.output(of: "/usr/bin/codesign", ["--verify", "--strict", app.path], within: 20) != nil)
+            for arguments in [["--force", "--sign", "-"], ["--verify", "--strict"]] {
+                try #require(await UpdatePackage.run("/usr/bin/codesign", arguments + [app.path], within: 20))
+            }
             #expect(throws: UpdateError.untrustedSignature) { try UpdateSignature.verify(app, is: version, macOS: macOS) }
             let apple = URL(filePath: "/System/Applications/Calculator.app")
             #expect(throws: UpdateError.untrustedSignature) { try UpdateSignature.verify(apple, is: version, macOS: macOS) }
@@ -243,6 +244,7 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
         /// Sent before the connection goes quiet.
         var stuckAfter: Int?
         var obstacle: String?
+        var otherCopies: [pid_t] = []
         var onPrepare: () throws -> Void = {}
         var accepts: @Sendable (URL, AppVersion) throws -> Void = {
             try UpdateSignature.verifyDescription(of: $0, is: $1, macOS: ProcessInfo.processInfo.operatingSystemVersion)
@@ -257,14 +259,17 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
             settingsStore = SettingsStore(defaults: try #require(UserDefaults(suiteName: folder.appending(path: "settings").path)))
             try makeApp(at: installed, version: "0.1.0")
             try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
-            diskImage = try await Task.detached {
-                try makeApp(at: folder.appending(path: "volume/Renn.app"), version: "0.2.0")
-                let image = folder.appending(path: "new.dmg")
-                let arguments = ["makehybrid", "-quiet", "-hfs", "-o", image.path, folder.appending(path: "volume").path]
-                try #require(CommandLineTool.output(of: "/usr/bin/hdiutil", arguments, within: 30) != nil)
-                return try Data(contentsOf: image)
-            }.value
-            checksum = try TrustedDownload.sha256(of: folder.appending(path: "new.dmg"))
+            try makeApp(at: folder.appending(path: "volume/Renn.app"), version: "0.2.0")
+            let image = folder.appending(path: "new.dmg")
+            let arguments = ["makehybrid", "-quiet", "-hfs", "-o", image.path, folder.appending(path: "volume").path]
+            try #require(await UpdatePackage.run("/usr/bin/hdiutil", arguments, within: 30))
+            diskImage = try Data(contentsOf: image)
+            checksum = try TrustedDownload.sha256(of: image)
+        }
+
+        func install(_ version: String) throws {
+            try FileManager.default.removeItem(at: installed)
+            try makeApp(at: installed, version: version)
         }
 
         var temporary: URL { folder.appending(path: "temporary") }
@@ -288,7 +293,7 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
                 }
             }
             return UpdateEnvironment(
-                currentVersion: AppVersion(current), session: session, verify: accepts, destination: { [installed] in installed }, otherCopies: { [] },
+                currentVersion: AppVersion(current), session: session, verify: accepts, destination: { [installed] in installed }, otherCopies: { [self] in otherCopies },
                 relaunch: { [self] in events.append("relaunch \($0.lastPathComponent) \(installedVersion)") },
                 quit: { [self] in events.append("quit") }, temporaryFolder: temporary
             )
@@ -378,24 +383,66 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
         }
     }
 
-    @Test func waitsForTheRecordingToEnd() async throws {
+    private enum Surprise: CaseIterable { case recording, otherCopy, sameVersion, newerVersion }
+    private enum Moment: CaseIterable { case before, whileDownloading, whileSaving }
+
+    /// Another copy may be recording, and this one may be an old one that was opened from somewhere else.
+    @Test(arguments: Surprise.allCases, Moment.allCases)
+    private func isNeverInstalledOver(surprise: Surprise, moment: Moment) async throws {
+        try await withBench { bench in
+            let other = try Process.run(URL(filePath: "/bin/sleep"), arguments: ["300"])
+            defer { other.terminate() }
+            var expected = (reason: "Finish your recording before updating.", version: "0.1.0")
+            let appear = {
+                switch surprise {
+                case .recording: bench.obstacle = expected.reason
+                case .otherCopy:
+                    bench.otherCopies = [other.processIdentifier]
+                    expected.reason = "Quit the other copy of Renn before updating."
+                case .sameVersion, .newerVersion:
+                    expected.version = surprise == .sameVersion ? "0.2.0" : "0.3.0"
+                    try bench.install(expected.version)
+                    expected.reason = "Renn \(expected.version) is already installed in Applications. Quit this copy and open that one."
+                }
+            }
+            let updater = bench.updater()
+            await updater.checkNow().value
+            if moment == .before { try appear() } else if moment == .whileSaving { bench.onPrepare = appear }
+            updater.update()
+            if moment == .whileDownloading { try appear() }
+            await updater.work?.value
+            #expect(reason(updater) == expected.reason && bench.installedVersion == expected.version && other.isRunning)
+            #expect(bench.requestedPaths.contains("Renn.dmg") == (moment != .before) && bench.leftovers.isEmpty)
+            #expect(bench.events == (moment == .whileSaving ? ["prepare 0.1.0, 0 left", "resume"] : []))
+        }
+    }
+
+    private func isAttached(_ folder: URL) throws -> Bool {
+        try #require(GitHubCLI.output(of: "/usr/bin/hdiutil", ["info"], within: 10)).contains(folder.lastPathComponent)
+    }
+
+    @Test(arguments: [0, 15, 40, 80, 150])
+    func quittingWhileTheDiskImageOpensLeavesNothingAttached(milliseconds: Int) async throws {
         try await withBench { bench in
             let updater = bench.updater()
             await updater.checkNow().value
-            let requests = bench.requestedPaths.count
-            bench.obstacle = "Finish your recording before updating."
             updater.update()
-            // Before downloading anything.
-            #expect(updater.work == nil && reason(updater) == bench.obstacle && bench.requestedPaths.count == requests)
-
-            // Started while it was downloading.
-            bench.obstacle = nil
-            updater.update()
-            bench.obstacle = "Finish your recording before updating."
-            await updater.work?.value
-            #expect(reason(updater) == bench.obstacle && bench.events.isEmpty)
-            #expect(bench.installedVersion == "0.1.0" && bench.leftovers.isEmpty)
+            try await waitUntil { if case .verifying = updater.phase { true } else { false } }
+            try await Task.sleep(for: .milliseconds(milliseconds))
+            await updater.stop()
+            // Over, rather than given up on.
+            #expect(updater.work == nil)
+            #expect(try bench.leftovers.isEmpty && !isAttached(bench.folder))
         }
+    }
+
+    @Test func aToolEndsInTimeButIsNeverCutShort() async throws {
+        #expect(await !UpdatePackage.run("/bin/sleep", ["30"], within: 0.2))
+        #expect(await !UpdatePackage.run("/nowhere", [], within: 10))
+        let tool = Task { await UpdatePackage.run("/bin/sleep", ["0.5"], within: 30) }
+        try await Task.sleep(for: .milliseconds(100))
+        tool.cancel()
+        #expect(await tool.value)
     }
 
     @Test func cancellingTheDownloadLeavesNothingBehind() async throws {
@@ -508,6 +555,39 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
         }
     }
 
+    /// Started while everything is being saved, it would be cut short by the new copy.
+    @Test func nothingNewStartsWhileItIsBeingReplaced() async throws {
+        try await withBench { bench in
+            try await withController(SessionEnvironment(hasScreenRecording: true, updates: bench.environment())) { controller, store, _ in
+                let session = try await store.createSession()
+                let ship = controller.reviewActions(for: session.id).onShipToLinear
+                let pin = PinItem(title: "A", appName: "Arc")
+                var actions = controller.reviewActions(for: session.id)
+                var refusals: [NitError?] = []
+                actions.onUpdatePin = { _ in
+                    // Not by itself while the disk image is still there, but right before the swap.
+                    guard bench.leftovers.isEmpty else { throw NitError.storageFailed("not yet") }
+                    controller.startSession()
+                    do { _ = try await ship(session, [], false) } catch { refusals.append(error as? NitError) }
+                }
+                let model = SessionReviewModel(
+                    session: QASession(id: session.id, pins: [pin]), directory: store.directory(for: session.id), totalBytes: 0,
+                    groupIssues: false, actions: actions
+                )
+                controller.review.model = model
+                await controller.updater.checkNow().value
+                let typing = controller.updater.$phase.sink {
+                    if case .installing = $0 { model.binding(pin.id, \.title, default: "").wrappedValue = "B" }
+                }
+                defer { typing.cancel() }
+                controller.updater.update()
+                await controller.updater.work?.value
+                #expect(refusals == [.linearRequestFailed("Renn is closing. Try again once it’s open again.")])
+                #expect(controller.liveSession == nil && bench.installedVersion == "0.2.0" && bench.events.last == "quit")
+            }
+        }
+    }
+
     /// Kept, everything goes on as before. Given up, the update goes on, and nothing asks again on the way out.
     @Test(arguments: [true, false])
     func editsAreSavedOrGivenUpBeforeAnythingIsReplaced(givesUp: Bool) async throws {
@@ -530,17 +610,17 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
                 await updater.checkNow().value
                 updater.update()
                 await updater.work?.value
-                #expect(!versionsWhenAsked.isEmpty && versionsWhenAsked.allSatisfy { $0 == "0.1.0" })
+                // Once, even though saving still fails.
+                #expect(versionsWhenAsked == ["0.1.0"])
 
                 if givesUp {
                     #expect(bench.installedVersion == "0.2.0" && bench.events.last == "quit")
-                    let count = versionsWhenAsked.count
                     controller.review.confirmDiscard = { _ in
                         versionsWhenAsked.append("again")
                         return false
                     }
                     #expect(await controller.prepareToQuit())
-                    #expect(versionsWhenAsked.count == count)
+                    #expect(versionsWhenAsked == ["0.1.0"])
                 } else {
                     #expect(reason(updater) == "Save your edits in Review before updating." && model.hasUnsavedEdits)
                     #expect(bench.installedVersion == "0.1.0" && bench.events.isEmpty)
@@ -570,6 +650,7 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
     @Test(.enabled(if: ProcessInfo.processInfo.environment["RENN_UPDATE_LIVE"] != nil))
     func installsTheRealRelease() async throws {
         try await withBench { bench in
+            try bench.install("0.0.1")
             var environment = bench.environment(current: "0.0.1")
             environment.session = TrustedDownload.session
             // What runs this test is signed by Apple, so its team isn't the one to expect.

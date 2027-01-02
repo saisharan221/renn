@@ -246,10 +246,10 @@ private func context(_ key: String) -> String { "Old context\n\n_Renn context ·
     }
 
     @Test func theCLIRunsWithoutAShellAndNeverForLong() {
-        #expect(CommandLineTool.output(of: "/bin/echo", ["$HOME; id"]) == "$HOME; id\n")
-        #expect(CommandLineTool.output(of: "/usr/bin/false", []) == nil && CommandLineTool.output(of: "/nonexistent/gh", []) == nil)
+        #expect(GitHubCLI.output(of: "/bin/echo", ["$HOME; id"]) == "$HOME; id\n")
+        #expect(GitHubCLI.output(of: "/usr/bin/false", []) == nil && GitHubCLI.output(of: "/nonexistent/gh", []) == nil)
         let start = ContinuousClock.now
-        #expect(CommandLineTool.output(of: "/bin/sleep", ["20"], within: 0.2) == nil)
+        #expect(GitHubCLI.output(of: "/bin/sleep", ["20"], within: 0.2) == nil)
         #expect(start.duration(to: .now) < .seconds(5))
     }
 

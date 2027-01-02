@@ -858,6 +858,15 @@ public final class SessionReviewModel: ObservableObject {
         return failures == failedWrites
     }
 
+    /// The user would rather lose what couldn't be saved, so nobody asks about it again. Later edits count as usual.
+    func giveUpEdits() {
+        debounce?.cancel()
+        unsavedPinIDs = []
+        hasUnsavedTranscript = false
+        (savedTitle, savedSummary) = (session.title, session.summary)
+        needsBundleExport = false
+    }
+
     /// Together with the unsaved pins, so a rewrite of the whole session lands on disk at once. After the transcript,
     /// whose own save clears what was made from what it no longer says.
     private func saveGeneratedTextIfNeeded() async throws {
@@ -1212,7 +1221,9 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
             if await model.finishEditing() { return true }
             window?.bringToFront()
             let reason = model.errorMessage ?? "Try again in a moment."
-            return if let confirmDiscard { await confirmDiscard(reason) } else { await askToDiscard(reason) }
+            let isGivenUp = if let confirmDiscard { await confirmDiscard(reason) } else { await askToDiscard(reason) }
+            if isGivenUp { model.giveUpEdits() }
+            return isGivenUp
         }
         finishing = task
         defer { finishing = nil }

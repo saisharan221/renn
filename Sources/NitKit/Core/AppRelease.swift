@@ -52,6 +52,10 @@ struct UpdateError: LocalizedError, Equatable {
     static let unreadableImage = Self("The downloaded disk image couldn’t be opened.")
     static let untrustedSignature = Self("The download isn’t signed by Renn’s developer, so it wasn’t installed.")
     static let wrongVersion = Self("The download isn’t the version it should be, so it wasn’t installed.")
+    static let otherCopyOpen = Self("Quit the other copy of Renn before updating.")
+    static func alreadyInstalled(_ version: AppVersion, in folder: String) -> Self {
+        Self("Renn \(version) is already installed in \(folder). Quit this copy and open that one.")
+    }
     static func needsNewerMacOS(_ version: String) -> Self { Self("This version of Renn needs macOS \(version) or later.") }
     static func cannotReplace(in folder: String) -> Self {
         Self("Renn can’t change “\(folder)” on this Mac. Download the new version and drag it there instead.")
@@ -236,10 +240,15 @@ enum UpdateSignature {
         try verifyDescription(of: app, is: version, macOS: macOS)
     }
 
+    /// Read from disk every time. `Bundle` would remember what was there before.
+    static func info(of app: URL) -> [String: Any] {
+        guard let data = try? Data(contentsOf: app.appending(path: "Contents/Info.plist")) else { return [:] }
+        return (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] ?? [:]
+    }
+
     /// Covered by the signature, so only worth reading after it. An older release is signed just as well as a new one.
     static func verifyDescription(of app: URL, is version: AppVersion, macOS: OperatingSystemVersion) throws {
-        let data = try Data(contentsOf: app.appending(path: "Contents/Info.plist"))
-        let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] ?? [:]
+        let info = info(of: app)
         guard info["CFBundleIdentifier"] as? String == bundleIdentifier,
               info["CFBundleShortVersionString"] as? String == version.description
         else { throw UpdateError.wrongVersion }

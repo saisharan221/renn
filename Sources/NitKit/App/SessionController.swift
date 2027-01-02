@@ -128,7 +128,10 @@ public final class SessionController: ObservableObject {
     private var isTransitioning = false
     /// Bumped when a session starts or starts ending. A pin flow from an older generation never presents or discards.
     private var sessionGeneration = 0
+    /// Nothing new may start: it would be cut short.
+    private var isClosing: Bool { isQuitting || isUpdating }
     private var isQuitting = false
+    private var isUpdating = false
     /// An update has taken this copy's place on disk, after everything was saved. Nothing may keep it open any more.
     private var isReplaced = false
     /// Ending and quitting share one finalization, so Quit waits for an End already under way.
@@ -240,7 +243,7 @@ public final class SessionController: ObservableObject {
             await recoverInterruptedSessions()
             Task.detached(priority: .utility) { [store] in try? store.syncMemory() }
             await refreshRecentSessions()
-            guard liveSession == nil, !isQuitting, Self.shouldShowOnboardingOnLaunch(
+            guard liveSession == nil, !isClosing, Self.shouldShowOnboardingOnLaunch(
                 settings: settingsStore.load(),
                 hasExistingSessions: !recentSessions.isEmpty
             ) else { return }
@@ -269,7 +272,11 @@ public final class SessionController: ObservableObject {
             await Task { _ = await review.model?.finishEditing() }.value(within: .seconds(5))
             return true
         }
-        guard await finishWork() else { return false }
+        isQuitting = true
+        guard await finishWork() else {
+            isQuitting = false
+            return false
+        }
         await updater.stop()
         return true
     }
@@ -284,35 +291,32 @@ public final class SessionController: ObservableObject {
     /// The same as for quitting, except that nothing under way is cut short for it.
     private func prepareToUpdate() async throws {
         if let updateObstacle { throw UpdateError(updateObstacle) }
+        isUpdating = true
         guard await finishWork() else { throw UpdateError("Save your edits in Review before updating.") }
     }
 
-    /// Quitting was called off.
+    /// The update was called off.
     private func stayOpen() {
-        isQuitting = false
+        isUpdating = false
         applyHotKeys()
     }
 
+    /// Returns false when the user would rather stay. Only call it while `isClosing`, so nothing is added meanwhile.
     private func finishWork() async -> Bool {
-        isQuitting = true
         review.model?.cancelPolishing()
         cutOffCapture()
         invalidatePinFlows()
         overlay.cancel()
         stopCopying()
         await finishSession()
-        guard await review.finishEditing() else {
-            isQuitting = false
-            return false
-        }
+        guard await review.finishEditing() else { return false }
         await finishTranscriptions()
-        // A Disconnect cut short would leave the app connected.
-        await agents.finishChanges()
-        // Typed while the last words were being read.
-        guard await review.finishEditing() else {
-            isQuitting = false
-            return false
-        }
+        repeat {
+            // A Disconnect cut short would leave the app connected.
+            await agents.finishChanges()
+            // Typed or deleted while the last words were being read. Nothing is asked about what was given up before.
+            guard await review.finishEditing() else { return false }
+        } while agents.isBusy
         hotKeys.unregisterAll()
         return true
     }
@@ -390,7 +394,7 @@ public final class SessionController: ObservableObject {
     @discardableResult
     private func beginSession(asQuickPin isQuickPin: Bool = false) async -> Bool {
         guard liveSession == nil else { return true }
-        guard !isTransitioning, !isQuitting, ensureScreenRecording() else { return false }
+        guard !isTransitioning, !isClosing, ensureScreenRecording() else { return false }
         isTransitioning = true
         defer { isTransitioning = false }
         // Before waiting for the disk, or an earlier session could still reach the clipboard meanwhile.
@@ -398,7 +402,7 @@ public final class SessionController: ObservableObject {
         do {
             let settings = settingsStore.load()
             let session = try await store.createSession(isRecording: true)
-            guard !isQuitting else {
+            guard !isClosing else {
                 try await store.deleteSession(id: session.id)
                 return false
             }
@@ -445,7 +449,7 @@ public final class SessionController: ObservableObject {
         Task {
             await drawing?.value
             await finishSession()
-            guard !isQuitting else { return }
+            guard !isClosing else { return }
             if let copy { return await finish(copy, as: status) }
             // Outside the finalization, which Quit waits for: this may ask about unsaved edits of another session.
             if finalizedSessionID == id { await reviewEnded(id) }
@@ -789,7 +793,7 @@ public final class SessionController: ObservableObject {
     /// - Parameter fromHUD: The pointer is on the pill, so freeze the display of the app under test instead.
     private func pinIssue(fromHUD: Bool) {
         if overlay.isPresented { return overlay.submit() }
-        guard captureTask == nil, captureEnd == nil, !isTransitioning, !isQuitting else { return }
+        guard captureTask == nil, captureEnd == nil, !isTransitioning, !isClosing else { return }
         let preferredDisplay = fromHUD
             ? NSWorkspace.shared.frontmostApplication.flatMap { ScreenCapturer.display(ofFrontWindowOf: $0.processIdentifier) }
             : nil
@@ -833,7 +837,7 @@ public final class SessionController: ObservableObject {
         // Taken now, so what led up to the pin doesn't expire while drawing.
         let telemetry = await webBridge.snapshot(before: pinTime)
         // Checked right before covering the screen: never for a session that ended, or while quitting.
-        guard !Task.isCancelled, !isQuitting, generation == sessionGeneration, liveSessionID == sessionID,
+        guard !Task.isCancelled, !isClosing, generation == sessionGeneration, liveSessionID == sessionID,
               let startedAt = liveSession?.startedAt
         else { return false }
 
@@ -1028,7 +1032,7 @@ public final class SessionController: ObservableObject {
     /// Tidies a session that just ended while its review is already open, once everything said in it is there.
     func polishReview(of id: String) {
         let settings = settingsStore.load()
-        guard !isQuitting, !transcribingSessionIDs.contains(id), !deletingSessionIDs.contains(id),
+        guard !isClosing, !transcribingSessionIDs.contains(id), !deletingSessionIDs.contains(id),
               settings.structureTicketsOnDevice, let model = review.model, model.session.id == id
         else { return }
         model.polishSpokenHighlights(with: automaticWriter(for: id, settings))
@@ -1279,8 +1283,9 @@ public final class SessionController: ObservableObject {
     }
 
     private func beginShipping(to tracker: IssueTracker) throws {
-        let reason = "Pins are already being shipped."
-        guard !isShipping else { throw tracker == .linear ? NitError.linearRequestFailed(reason) : .githubRequestFailed(reason) }
+        // Cut short, an issue could be filed without Renn ever knowing.
+        let reason = isClosing ? "Renn is closing. Try again once it’s open again." : isShipping ? "Pins are already being shipped." : nil
+        if let reason { throw tracker == .linear ? NitError.linearRequestFailed(reason) : .githubRequestFailed(reason) }
         isShipping = true
     }
 

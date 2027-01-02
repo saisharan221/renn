@@ -67,13 +67,14 @@ enum AppLocationGuard {
     /// would be left running without its files, so then nothing is replaced. Any other failure leaves it as it was, too.
     /// - Parameters:
     ///   - current: Never asked to quit. When it is the installed copy, it has to quit right after this returns.
+    ///   - quit: Asks another copy to. Nil refuses right away instead, as that could end a recording in it.
     ///   - beforeReplacing: Once the new version is copied and no other copy is open. Nothing else runs on the main actor
     ///     between its return and the swap, and throwing calls the swap off.
     @MainActor
     static func move(
         _ bundle: URL, to destination: URL = installedURL, patience: Duration = .seconds(15), files: FileManager = .default,
         current: pid_t = getpid(), others: () -> [pid_t] = otherCopies,
-        quit: (pid_t) -> Bool = { NSRunningApplication(processIdentifier: $0)?.terminate() ?? false },
+        quit: ((pid_t) -> Bool)? = { NSRunningApplication(processIdentifier: $0)?.terminate() ?? false },
         beforeReplacing: @MainActor () async throws -> Void = {}
     ) async throws {
         let staging = try files.url(
@@ -86,7 +87,7 @@ enum AppLocationGuard {
         let deadline = ContinuousClock.now + patience
         var asked: Set<pid_t> = [], isReady = false
         while true {
-            let open = asked.union(others()).union(apps(runningFrom: destination)).subtracting([current]).filter(isRunning)
+            let open = openCopies(at: destination, except: current, others: others()).union(asked.filter(isRunning))
             if open.isEmpty {
                 if isReady { break }
                 try await beforeReplacing()
@@ -95,7 +96,7 @@ enum AppLocationGuard {
                 continue
             }
             isReady = false
-            guard ContinuousClock.now < deadline else { throw OtherCopyOpen() }
+            guard let quit, ContinuousClock.now < deadline else { throw OtherCopyOpen() }
             // One that is still starting can't be asked yet.
             for process in open.subtracting(asked) where quit(process) { asked.insert(process) }
             try await Task.sleep(for: .milliseconds(50))
@@ -119,6 +120,11 @@ enum AppLocationGuard {
     }
 
     private static func isRunning(_ process: pid_t) -> Bool { kill(process, 0) == 0 || errno != ESRCH }
+
+    /// Every copy of Renn but `current`. The one at `destination` counts even when it is only just starting.
+    static func openCopies(at destination: URL, except current: pid_t = getpid(), others: [pid_t]) -> Set<pid_t> {
+        Set(others).union(apps(runningFrom: destination)).subtracting([current]).filter(isRunning)
+    }
 
     static func otherCopies() -> [pid_t] {
         NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
