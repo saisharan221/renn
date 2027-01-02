@@ -167,6 +167,8 @@ public final class SessionReviewModel: ObservableObject {
     private var debounce: Task<Void, Never>?
     /// Writes run one after another, so an older edit can never land on top of a newer one.
     private var lastWrite: Task<Bool, Never>?
+    /// How many of them aren't over yet.
+    private var pendingWrites = 0
 
     struct PolishRequest: Equatable, Identifiable {
         let id = UUID()
@@ -848,13 +850,20 @@ public final class SessionReviewModel: ObservableObject {
         !unsavedPinIDs.isEmpty || hasUnsavedTranscript || hasUnsavedText || needsBundleExport
     }
 
-    /// Saves until nothing is left to save, including what is typed or still being deleted meanwhile. Returns false,
-    /// with the edits still here, when any of that failed.
+    /// Everything is on disk. A deletion isn't an unsaved edit, but it may still be waiting for its turn.
+    var isSettled: Bool { !hasUnsavedEdits && pendingWrites == 0 }
+
+    /// Saves until nothing is left to save, including what is typed or deleted meanwhile. Returns false, with the edits
+    /// still here, when any of that failed.
     func finishEditing() async -> Bool {
         let failures = failedWrites
         repeat {
-            guard await saveEdits() else { return false }
-        } while hasUnsavedEdits
+            guard await saveEdits() else {
+                // Whoever gives up the edits still wants the deletions.
+                while pendingWrites > 0 { _ = await lastWrite?.value }
+                return false
+            }
+        } while !isSettled
         return failures == failedWrites
     }
 
@@ -889,7 +898,9 @@ public final class SessionReviewModel: ObservableObject {
     /// Queued before returning, so a save requested right after runs after this write. Its value is whether it worked.
     private func scheduleWrite(_ write: @escaping @MainActor () async throws -> Void) -> Task<Bool, Never> {
         let previous = lastWrite
+        pendingWrites += 1
         let task = Task {
+            defer { pendingWrites -= 1 }
             _ = await previous?.value
             do {
                 try await write()
@@ -1214,10 +1225,18 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
     /// Saves what was edited here. Returns whether the window may go: everything is on disk, or the user gave up what
     /// couldn't be saved. Otherwise the window stays, with the edits and the reason in it.
     public func finishEditing() async -> Bool {
-        model?.cancelPolishing()
-        if let finishing { return await finishing.value }
-        guard let model else { return true }
+        while let model {
+            model.cancelPolishing()
+            guard await (finishing ?? finish(model)).value else { return false }
+            // Or something was typed or deleted in the moment until this went on.
+            if model.isSettled { break }
+        }
+        return true
+    }
+
+    private func finish(_ model: SessionReviewModel) -> Task<Bool, Never> {
         let task = Task {
+            defer { finishing = nil }
             if await model.finishEditing() { return true }
             window?.bringToFront()
             let reason = model.errorMessage ?? "Try again in a moment."
@@ -1226,8 +1245,7 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
             return isGivenUp
         }
         finishing = task
-        defer { finishing = nil }
-        return await task.value
+        return task
     }
 
     private func askToDiscard(_ reason: String) async -> Bool {

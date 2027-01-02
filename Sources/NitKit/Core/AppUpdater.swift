@@ -17,6 +17,7 @@ struct UpdateEnvironment {
         SessionController.quit()
     }
     var temporaryFolder = FileManager.default.temporaryDirectory
+    var hdiutil = "/usr/bin/hdiutil"
 }
 
 /// What an update needs from the rest of Renn.
@@ -65,6 +66,8 @@ final class AppUpdater: ObservableObject {
     private let host: UpdateHost
     private var schedule: Task<Void, Never>?
     private(set) var work: Task<Void, Never>?
+    /// The latest one. If its disk image couldn't be closed, that is tried again before the next one and before quitting.
+    private var package: UpdatePackage?
 
     private static let logger = Logger(subsystem: "com.renn", category: "update")
 
@@ -171,15 +174,15 @@ final class AppUpdater: ObservableObject {
         if let obstacle = host.obstacle() { throw UpdateError(obstacle) }
         // It may be recording, which asking it to quit would end.
         guard AppLocationGuard.openCopies(at: destination, others: environment.otherCopies()).isEmpty else { throw UpdateError.otherCopyOpen }
-        let folder = destination.deletingLastPathComponent()
-        // This copy may be an old one that was opened from somewhere else.
-        let installed = UpdateSignature.info(of: destination)["CFBundleShortVersionString"] as? String
-        if let installed = installed.flatMap(AppVersion.init), installed >= release.version {
-            throw UpdateError.alreadyInstalled(installed, in: folder.lastPathComponent)
+        let folder = destination.deletingLastPathComponent(), files = FileManager.default
+        let isInstalled = files.fileExists(atPath: destination.path)
+        if isInstalled {
+            // This copy may be an old one that was opened from somewhere else. Without a version, the installed one may be newer.
+            let installed = UpdateSignature.info(of: destination)["CFBundleShortVersionString"] as? String
+            guard let installed = installed.flatMap(AppVersion.init) else { throw UpdateError.unknownVersion(in: folder.lastPathComponent) }
+            guard installed < release.version else { throw UpdateError.alreadyInstalled(installed, in: folder.lastPathComponent) }
         }
-        let files = FileManager.default
-        guard files.isWritableFile(atPath: folder.path),
-              !files.fileExists(atPath: destination.path) || files.isWritableFile(atPath: destination.path)
+        guard files.isWritableFile(atPath: folder.path), !isInstalled || files.isWritableFile(atPath: destination.path)
         else { throw UpdateError.cannotReplace(in: folder.lastPathComponent) }
     }
 
@@ -192,14 +195,19 @@ final class AppUpdater: ObservableObject {
     /// waits for longer than everything in `UpdatePackage` may take, even if hdiutil hangs.
     func stop() async {
         schedule?.cancel()
+        schedule = nil
         work?.cancel()
-        await work?.value(within: .seconds(60))
+        await Task {
+            if let work { await work.value } else { try? await package?.discard() }
+        }.value(within: .seconds(70))
     }
 
     private func install(_ release: AppRelease, at destination: URL) async {
-        let package = UpdatePackage(in: environment.temporaryFolder)
         var isPrepared = false
         do {
+            try await package?.discard()
+            let package = UpdatePackage(in: environment.temporaryFolder, hdiutil: environment.hdiutil)
+            self.package = package
             try await package.download(release, session: environment.session) { [self] in phase = .downloading(release, $0) }
             try Task.checkCancellation()
             try checkObstacles(to: release, at: destination)
@@ -208,15 +216,16 @@ final class AppUpdater: ObservableObject {
             try Task.checkCancellation()
             phase = .installing(release)
             try await AppLocationGuard.move(app, to: destination, others: environment.otherCopies, quit: nil, beforeReplacing: {
-                // The new version is copied by now, so nothing has to be waited for once it is in place.
-                await package.discard()
+                // The new version is copied by now, so nothing has to be waited for once it is in place. Nobody would close
+                // an image that is still open then, so this stops here if it can't be closed.
+                try await package.discard()
                 isPrepared = true
                 try await host.prepare()
                 try Task.checkCancellation()
                 try checkObstacles(to: release, at: destination)
             })
         } catch {
-            await package.discard()
+            try? await package?.discard()
             if isPrepared { host.resume() }
             phase = Task.isCancelled ? .available(release) : .failed(release, error.localizedDescription)
             return
@@ -233,14 +242,15 @@ final class AppUpdater: ObservableObject {
 /// A release being unpacked, in a folder only this user can look into.
 struct UpdatePackage: Sendable {
     private static let sizeLimit = 100 << 20
-    private static let hdiutil = "/usr/bin/hdiutil"
     private static let logger = Logger(subsystem: "com.renn", category: "update")
 
     let folder: URL
+    private let hdiutil: String
     private var image: URL { folder.appending(path: "Renn.dmg") }
     private var volume: URL { folder.appending(path: "volume", directoryHint: .isDirectory) }
 
-    init(in parent: URL) {
+    init(in parent: URL, hdiutil: String) {
+        self.hdiutil = hdiutil
         folder = parent.appending(path: "renn-update-\(UUID().uuidString)", directoryHint: .isDirectory)
     }
 
@@ -271,22 +281,31 @@ struct UpdatePackage: Sendable {
     func open(verify: @Sendable (URL) throws -> Void) async throws -> URL {
         // Without checking it all over again, which its checksum has done and would take seconds, also when quitting.
         let arguments = ["attach", image.path, "-quiet", "-nobrowse", "-readonly", "-noautoopen", "-noverify", "-mountpoint", volume.path]
-        let isAttached = await Self.run(Self.hdiutil, arguments, within: 15)
+        let status = await Self.run(hdiutil, arguments, within: 15)
+        // macOS mounts the image of a killed hdiutil a moment later all the same, and only then can it be closed again. Waited
+        // for in a task of its own, since quitting cancels this one.
+        for _ in 0..<50 where status == nil && !isMounted {
+            await Task.detached { try? await Task.sleep(for: .milliseconds(100)) }.value
+        }
         try Task.checkCancellation()
         let app = volume.appending(path: "Renn.app", directoryHint: .isDirectory)
-        guard isAttached, isMounted, FileManager.default.fileExists(atPath: app.path) else { throw UpdateError.unreadableImage }
+        guard status == 0, isMounted, FileManager.default.fileExists(atPath: app.path) else { throw UpdateError.unreadableImage }
         try verify(app)
         return app
     }
 
-    /// Nothing is left afterwards. Deleting would reach into a volume that is still mounted, so then the folder stays.
-    func discard() async {
+    /// Nothing is left afterwards. Throws if the disk image can't be closed, and then leaves everything where it is, because
+    /// deleting would reach into it. Can be called again.
+    func discard() async throws {
         for force in [[], ["-force"]] {
-            if isMounted { _ = await Self.run(Self.hdiutil, ["detach", volume.path, "-quiet"] + force, within: 15) }
-            if !isMounted { try? FileManager.default.removeItem(at: folder) }
-            if !FileManager.default.fileExists(atPath: folder.path) { return }
+            if isMounted { _ = await Self.run(hdiutil, ["detach", volume.path, "-quiet"] + force, within: 15) }
+            // macOS refuses this while anything is mounted there, and nothing can be from then on.
+            guard rmdir(volume.path) == 0 || errno == ENOENT else { continue }
+            try? FileManager.default.removeItem(at: folder)
+            return
         }
-        Self.logger.error("\(folder.path, privacy: .public) couldn't be deleted")
+        Self.logger.error("\(volume.path, privacy: .public) couldn't be unmounted")
+        throw UpdateError.openImage
     }
 
     /// Also when there is no telling.
@@ -296,9 +315,9 @@ struct UpdatePackage: Sendable {
         return lstat(folder.path, &outside) != 0 || inside.st_dev != outside.st_dev
     }
 
-    /// Whether it succeeds in time. Cancelling the task doesn't cut it short: macOS mounts the image of a killed hdiutil a
-    /// moment later, when nobody is there to unmount it, and its helper never ends. So a time limit is only for one that hangs.
-    static func run(_ path: String, _ arguments: [String], within seconds: Double) async -> Bool {
+    /// Its exit status, or nil if it was killed or never ran. Cancelling the task doesn't cut it short, because a killed hdiutil
+    /// leaves a helper behind that never ends. So the time limit is only for one that hangs.
+    static func run(_ path: String, _ arguments: [String], within seconds: Double) async -> Int32? {
         let process = Process()
         process.executableURL = URL(filePath: path)
         process.arguments = arguments
@@ -306,10 +325,10 @@ struct UpdatePackage: Sendable {
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
         return await withCheckedContinuation { ended in
-            process.terminationHandler = { ended.resume(returning: $0.terminationStatus == 0) }
+            process.terminationHandler = { ended.resume(returning: $0.terminationReason == .exit ? $0.terminationStatus : nil) }
             do { try process.run() } catch {
                 process.terminationHandler = nil
-                return ended.resume(returning: false)
+                return ended.resume(returning: nil)
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
                 if process.isRunning { kill(process.processIdentifier, SIGKILL) }

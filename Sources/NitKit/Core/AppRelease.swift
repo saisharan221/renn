@@ -50,11 +50,15 @@ struct UpdateError: LocalizedError, Equatable {
     static let tooLarge = Self("The download is larger than Renn should be, so it was stopped.")
     static let wrongChecksum = Self("The download doesn’t match its published checksum, so it wasn’t installed.")
     static let unreadableImage = Self("The downloaded disk image couldn’t be opened.")
+    static let openImage = Self("The downloaded disk image couldn’t be closed again, so nothing was installed. Try again, or restart your Mac first.")
     static let untrustedSignature = Self("The download isn’t signed by Renn’s developer, so it wasn’t installed.")
     static let wrongVersion = Self("The download isn’t the version it should be, so it wasn’t installed.")
     static let otherCopyOpen = Self("Quit the other copy of Renn before updating.")
     static func alreadyInstalled(_ version: AppVersion, in folder: String) -> Self {
         Self("Renn \(version) is already installed in \(folder). Quit this copy and open that one.")
+    }
+    static func unknownVersion(in folder: String) -> Self {
+        Self("Renn can’t tell which version is in “\(folder)”, so it wasn’t replaced. Download the new version and drag it there instead.")
     }
     static func needsNewerMacOS(_ version: String) -> Self { Self("This version of Renn needs macOS \(version) or later.") }
     static func cannotReplace(in folder: String) -> Self {

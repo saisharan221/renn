@@ -204,7 +204,7 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
             try makeApp(at: app, version: "0.2.0")
             #expect(throws: UpdateError.untrustedSignature) { try UpdateSignature.verify(app, is: version, macOS: macOS) }
             for arguments in [["--force", "--sign", "-"], ["--verify", "--strict"]] {
-                try #require(await UpdatePackage.run("/usr/bin/codesign", arguments + [app.path], within: 20))
+                try #require(await UpdatePackage.run("/usr/bin/codesign", arguments + [app.path], within: 20) == 0)
             }
             #expect(throws: UpdateError.untrustedSignature) { try UpdateSignature.verify(app, is: version, macOS: macOS) }
             let apple = URL(filePath: "/System/Applications/Calculator.app")
@@ -245,6 +245,7 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
         var stuckAfter: Int?
         var obstacle: String?
         var otherCopies: [pid_t] = []
+        private var hdiutil = "/usr/bin/hdiutil"
         var onPrepare: () throws -> Void = {}
         var accepts: @Sendable (URL, AppVersion) throws -> Void = {
             try UpdateSignature.verifyDescription(of: $0, is: $1, macOS: ProcessInfo.processInfo.operatingSystemVersion)
@@ -262,7 +263,7 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
             try makeApp(at: folder.appending(path: "volume/Renn.app"), version: "0.2.0")
             let image = folder.appending(path: "new.dmg")
             let arguments = ["makehybrid", "-quiet", "-hfs", "-o", image.path, folder.appending(path: "volume").path]
-            try #require(await UpdatePackage.run("/usr/bin/hdiutil", arguments, within: 30))
+            try #require(await UpdatePackage.run("/usr/bin/hdiutil", arguments, within: 30) == 0)
             diskImage = try Data(contentsOf: image)
             checksum = try TrustedDownload.sha256(of: image)
         }
@@ -270,6 +271,19 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
         func install(_ version: String) throws {
             try FileManager.default.removeItem(at: installed)
             try makeApp(at: installed, version: version)
+        }
+
+        /// Runs `script` before the real hdiutil, which it can also keep from running.
+        func meddleWithHdiutil(_ script: String) throws {
+            hdiutil = folder.appending(path: "hdiutil").path
+            try Data("#!/bin/sh\n\(script)\nexec /usr/bin/hdiutil \"$@\"\n".utf8).write(to: URL(filePath: hdiutil))
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hdiutil)
+        }
+
+        func closeImages() {
+            for path in leftovers.map({ temporary.appending(path: "\($0)/volume").path }) where FileManager.default.fileExists(atPath: path + "/Renn.app") {
+                _ = GitHubCLI.output(of: "/usr/bin/hdiutil", ["detach", path, "-force", "-quiet"], within: 15)
+            }
         }
 
         var temporary: URL { folder.appending(path: "temporary") }
@@ -295,7 +309,7 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
             return UpdateEnvironment(
                 currentVersion: AppVersion(current), session: session, verify: accepts, destination: { [installed] in installed }, otherCopies: { [self] in otherCopies },
                 relaunch: { [self] in events.append("relaunch \($0.lastPathComponent) \(installedVersion)") },
-                quit: { [self] in events.append("quit") }, temporaryFolder: temporary
+                quit: { [self] in events.append("quit") }, temporaryFolder: temporary, hdiutil: hdiutil
             )
         }
 
@@ -312,11 +326,15 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
     }
 
     private func withBench(_ body: (Bench) async throws -> Void) async throws {
-        try await withFolder { try await body(Bench(in: $0)) }
+        try await withFolder {
+            let bench = try await Bench(in: $0)
+            defer { bench.closeImages() }
+            try await body(bench)
+        }
     }
 
     private func waitUntil(_ condition: () -> Bool) async throws {
-        for _ in 0..<500 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<3000 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
     }
 
     private func reason(_ updater: AppUpdater) -> String? {
@@ -383,7 +401,7 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
         }
     }
 
-    private enum Surprise: CaseIterable { case recording, otherCopy, sameVersion, newerVersion }
+    private enum Surprise: CaseIterable { case recording, otherCopy, sameVersion, newerVersion, unknownVersion }
     private enum Moment: CaseIterable { case before, whileDownloading, whileSaving }
 
     /// Another copy may be recording, and this one may be an old one that was opened from somewhere else.
@@ -403,6 +421,9 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
                     expected.version = surprise == .sameVersion ? "0.2.0" : "0.3.0"
                     try bench.install(expected.version)
                     expected.reason = "Renn \(expected.version) is already installed in Applications. Quit this copy and open that one."
+                case .unknownVersion:
+                    expected = (UpdateError.unknownVersion(in: "Applications").localizedDescription, "nightly")
+                    try bench.install(expected.version)
                 }
             }
             let updater = bench.updater()
@@ -417,8 +438,35 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
         }
     }
 
-    private func isAttached(_ folder: URL) throws -> Bool {
-        try #require(GitHubCLI.output(of: "/usr/bin/hdiutil", ["info"], within: 10)).contains(folder.lastPathComponent)
+    /// It may be newer, or only half copied. Once the user has moved it away, the update goes through.
+    @Test func aCopyWithoutAReadableVersionIsNeverReplaced() async throws {
+        try await withBench { bench in
+            let updater = bench.updater(), info = bench.installed.appending(path: "Contents/Info.plist")
+            await updater.checkNow().value
+            func value(_ version: String) -> String { "<plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key>\(version)</dict></plist>" }
+            for text in [nil, "", "abc", "<plist version=\"1.0\"><array/></plist>", value("<integer>3</integer>"), value("<string></string>"), value("<string>1.0</string>")] {
+                try FileManager.default.removeItem(at: info)
+                try text.map { try Data($0.utf8).write(to: info) }
+                updater.update()
+                #expect(updater.work == nil && reason(updater)?.contains("can’t tell which version is in “Applications”") == true, "\(text ?? "none")")
+                if text == nil { try Data().write(to: info) }
+            }
+            #expect(FileManager.default.fileExists(atPath: bench.installed.appending(path: "Contents/MacOS/Renn").path))
+            #expect(!bench.requestedPaths.contains("Renn.dmg") && bench.events.isEmpty)
+            try FileManager.default.removeItem(at: bench.installed)
+            updater.update()
+            await updater.work?.value
+            #expect(bench.installedVersion == "0.2.0" && bench.events.last == "quit")
+        }
+    }
+
+    /// Whether an image from `folder` is open, mounted or not. hdiutil may miss one while others come and go, so this can't
+    /// tell that one is.
+    private func isAttached(_ folder: URL) async throws -> Bool {
+        let script = "disks=$(/usr/bin/hdiutil info) || exit 2; case $disks in *\(folder.lastPathComponent)*) exit 0;; esac; exit 1"
+        let status = await UpdatePackage.run("/bin/sh", ["-c", script], within: 30)
+        try #require(status == 0 || status == 1)
+        return status == 0
     }
 
     @Test(arguments: [0, 15, 40, 80, 150])
@@ -432,17 +480,89 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
             await updater.stop()
             // Over, rather than given up on.
             #expect(updater.work == nil)
-            #expect(try bench.leftovers.isEmpty && !isAttached(bench.folder))
+            #expect(try await !isAttached(bench.folder) && bench.leftovers.isEmpty)
+        }
+    }
+
+    /// When hdiutil hangs, it is killed, and macOS mounts the image a moment later. This one does so whatever happens to the
+    /// download meanwhile.
+    @Test(arguments: [true, false])
+    func aDiskImageThatOpensAfterAllIsClosedAgain(isQuitting: Bool) async throws {
+        try await withBench { bench in
+            let copy = bench.folder.appending(path: "copy.dmg").path, over = bench.folder.appending(path: "over").path
+            try bench.meddleWithHdiutil(#"""
+            [ "$1" = attach ] && {
+                ln "$2" \#(copy)
+                (sleep 0.3; mkdir -p "$9"; /usr/bin/hdiutil attach \#(copy) -quiet -nobrowse -readonly -noverify -mountpoint "$9"; touch \#(over)) &
+                kill -9 $$
+            }
+            """#)
+            let updater = bench.updater()
+            await updater.checkNow().value
+            updater.update()
+            if isQuitting {
+                try await waitUntil { if case .verifying = updater.phase { true } else { false } }
+                await updater.stop()
+                #expect(updater.work == nil)
+            } else {
+                await updater.work?.value
+                #expect(reason(updater) == UpdateError.unreadableImage.localizedDescription)
+            }
+            try await waitUntil { FileManager.default.fileExists(atPath: over) }
+            #expect(try await !isAttached(bench.folder) && bench.leftovers.isEmpty)
+            #expect(bench.installedVersion == "0.1.0" && bench.events.isEmpty)
+        }
+    }
+
+    @Test func aBusyDiskImageIsClosedByForce() async throws {
+        try await withBench { bench in
+            try bench.meddleWithHdiutil(#"case "$*" in detach*-quiet) exit 16;; esac"#)
+            let updater = bench.updater()
+            await updater.checkNow().value
+            updater.update()
+            await updater.work?.value
+            #expect(bench.installedVersion == "0.2.0" && bench.events.last == "quit")
+            #expect(try await !isAttached(bench.folder) && bench.leftovers.isEmpty)
+        }
+    }
+
+    /// Nobody would see it, so Renn neither goes on nor forgets about it.
+    @Test(arguments: [true, false])
+    func nothingIsReplacedWhileTheDiskImageStaysOpen(isQuitting: Bool) async throws {
+        try await withBench { bench in
+            let stuck = bench.folder.appending(path: "stuck")
+            try Data().write(to: stuck)
+            try bench.meddleWithHdiutil(#"[ "$1" = detach ] && [ -e \#(stuck.path) ] && exit 16"#)
+            let updater = bench.updater()
+            await updater.checkNow().value
+            // Trying again is no way around it.
+            for _ in 0..<2 {
+                updater.update()
+                await updater.work?.value
+                #expect(reason(updater) == UpdateError.openImage.localizedDescription)
+                #expect(bench.installedVersion == "0.1.0" && bench.events.isEmpty)
+                // Still the only one, still open, and nothing of it was deleted.
+                let folder = bench.temporary.appending(path: try #require(bench.leftovers.first))
+                #expect(try bench.leftovers.count == 1 && FileManager.default.contentsOfDirectory(atPath: folder.path).sorted() == ["Renn.dmg", "volume"])
+                #expect(FileManager.default.fileExists(atPath: folder.appending(path: "volume/Renn.app/Contents/Info.plist").path))
+            }
+
+            try FileManager.default.removeItem(at: stuck)
+            if isQuitting { await updater.stop() } else { updater.update() }
+            await updater.work?.value
+            #expect(bench.installedVersion == (isQuitting ? "0.1.0" : "0.2.0"))
+            #expect(try await !isAttached(bench.folder) && bench.leftovers.isEmpty)
         }
     }
 
     @Test func aToolEndsInTimeButIsNeverCutShort() async throws {
-        #expect(await !UpdatePackage.run("/bin/sleep", ["30"], within: 0.2))
-        #expect(await !UpdatePackage.run("/nowhere", [], within: 10))
+        #expect(await UpdatePackage.run("/bin/sleep", ["30"], within: 0.2) == nil)
+        #expect(await UpdatePackage.run("/nowhere", [], within: 10) == nil)
+        #expect(await UpdatePackage.run("/usr/bin/false", [], within: 10) == 1)
         let tool = Task { await UpdatePackage.run("/bin/sleep", ["0.5"], within: 30) }
         try await Task.sleep(for: .milliseconds(100))
         tool.cancel()
-        #expect(await tool.value)
+        #expect(await tool.value == 0)
     }
 
     @Test func cancellingTheDownloadLeavesNothingBehind() async throws {
@@ -555,23 +675,30 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
         }
     }
 
-    /// Started while everything is being saved, it would be cut short by the new copy.
+    /// Started while everything is being saved, it would be cut short by the new copy. So would a deletion that is still
+    /// waiting for that save.
     @Test func nothingNewStartsWhileItIsBeingReplaced() async throws {
         try await withBench { bench in
             try await withController(SessionEnvironment(hasScreenRecording: true, updates: bench.environment())) { controller, store, _ in
                 let session = try await store.createSession()
                 let ship = controller.reviewActions(for: session.id).onShipToLinear
-                let pin = PinItem(title: "A", appName: "Arc")
+                let pin = PinItem(title: "A", appName: "Arc"), other = PinItem(title: "C", appName: "Arc")
                 var actions = controller.reviewActions(for: session.id)
                 var refusals: [NitError?] = []
+                var versionWhenDeleted: String?
+                actions.onDeletePin = { _ in
+                    try await Task.sleep(for: .milliseconds(200))
+                    versionWhenDeleted = bench.installedVersion
+                }
                 actions.onUpdatePin = { _ in
                     // Not by itself while the disk image is still there, but right before the swap.
                     guard bench.leftovers.isEmpty else { throw NitError.storageFailed("not yet") }
                     controller.startSession()
+                    controller.review.model?.delete(other.id)
                     do { _ = try await ship(session, [], false) } catch { refusals.append(error as? NitError) }
                 }
                 let model = SessionReviewModel(
-                    session: QASession(id: session.id, pins: [pin]), directory: store.directory(for: session.id), totalBytes: 0,
+                    session: QASession(id: session.id, pins: [pin, other]), directory: store.directory(for: session.id), totalBytes: 0,
                     groupIssues: false, actions: actions
                 )
                 controller.review.model = model
@@ -584,6 +711,37 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
                 await controller.updater.work?.value
                 #expect(refusals == [.linearRequestFailed("Renn is closing. Try again once it’s open again.")])
                 #expect(controller.liveSession == nil && bench.installedVersion == "0.2.0" && bench.events.last == "quit")
+                #expect(versionWhenDeleted == "0.1.0")
+            }
+        }
+    }
+
+    /// Quitting waits for the disk image, and the review window can still be used until then.
+    @Test func whatIsDeletedWhileTheDiskImageClosesIsDeletedBeforeQuitting() async throws {
+        try await withBench { bench in
+            let opening = bench.folder.appending(path: "opening").path
+            try bench.meddleWithHdiutil(#"[ "$1" = attach ] && { touch \#(opening); sleep 1; }"#)
+            try await withController(SessionEnvironment(hasScreenRecording: true, updates: bench.environment())) { controller, store, _ in
+                let session = try await store.createSession(), pin = PinItem(title: "A", appName: "Arc")
+                var actions = controller.reviewActions(for: session.id), isDeleted = false
+                actions.onDeletePin = { _ in
+                    try await waitUntil { bench.leftovers.isEmpty }
+                    try await Task.sleep(for: .milliseconds(300))
+                    isDeleted = true
+                }
+                let model = SessionReviewModel(
+                    session: QASession(id: session.id, pins: [pin]), directory: store.directory(for: session.id), totalBytes: 0,
+                    groupIssues: false, actions: actions
+                )
+                controller.review.model = model
+                await controller.updater.checkNow().value
+                controller.updater.update()
+                try await waitUntil { FileManager.default.fileExists(atPath: opening) }
+                let quitting = Task { await controller.prepareToQuit() }
+                try await Task.sleep(for: .milliseconds(300))
+                model.delete(pin.id)
+                #expect(await quitting.value && isDeleted && controller.updater.work == nil)
+                #expect(try await !isAttached(bench.folder) && bench.leftovers.isEmpty && bench.installedVersion == "0.1.0")
             }
         }
     }
@@ -627,7 +785,10 @@ private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (
                     controller.startSession()
                     try await waitUntil { controller.liveSession != nil }
                     #expect(controller.liveSession != nil)
-                    controller.review.confirmDiscard = { _ in true }
+                    controller.review.confirmDiscard = { _ in
+                        updater.update()
+                        return updater.work == nil
+                    }
                     #expect(await controller.prepareToQuit())
                 }
             }

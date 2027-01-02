@@ -273,16 +273,17 @@ public final class SessionController: ObservableObject {
             return true
         }
         isQuitting = true
-        guard await finishWork() else {
+        guard await finishWork(stopping: updater) else {
             isQuitting = false
+            updater.start()
             return false
         }
-        await updater.stop()
         return true
     }
 
     /// Why Renn can't be replaced right now, for display.
     private var updateObstacle: String? {
+        if isQuitting { return "Renn is closing. Update once it’s open again." }
         if liveSession != nil || isTransitioning { return "Finish your recording before updating." }
         if !transcribingSessionIDs.isEmpty { return "Your last recording is still being transcribed. Update once it’s done." }
         return isShipping ? "Your issues are still being sent. Update once they’re filed." : nil
@@ -302,7 +303,8 @@ public final class SessionController: ObservableObject {
     }
 
     /// Returns false when the user would rather stay. Only call it while `isClosing`, so nothing is added meanwhile.
-    private func finishWork() async -> Bool {
+    /// - Parameter updater: To stop as well. Nil when it is the one asking.
+    private func finishWork(stopping updater: AppUpdater? = nil) async -> Bool {
         review.model?.cancelPolishing()
         cutOffCapture()
         invalidatePinFlows()
@@ -314,7 +316,8 @@ public final class SessionController: ObservableObject {
         repeat {
             // A Disconnect cut short would leave the app connected.
             await agents.finishChanges()
-            // Typed or deleted while the last words were being read. Nothing is asked about what was given up before.
+            await updater?.stop()
+            // Last, for what was typed or deleted during all of that. Nothing is asked about what was given up before.
             guard await review.finishEditing() else { return false }
         } while agents.isBusy
         hotKeys.unregisterAll()

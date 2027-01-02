@@ -504,6 +504,43 @@ private func linearText(of pin: PinItem) -> String {
         #expect(model.session.pins == [pin])
     }
 
+    private enum Click: CaseIterable { case duringTheSave, rightAfterIt, whileItFails, rightAfterGivingUp }
+
+    /// A deletion waits for the save before it. Nothing closes, updates or quits until it is over, even if it was clicked in
+    /// the moment between that save and going on.
+    @Test(arguments: Click.allCases)
+    private func nothingGoesOnWhileADeletionWaitsForItsTurn(click: Click) async {
+        let edited = PinItem(title: "A", appName: "Arc"), other = PinItem(title: "B", appName: "Arc")
+        let window = SessionReviewWindowController(), savingFails = [.whileItFails, .rightAfterGivingUp].contains(click)
+        var actions = ReviewHost().actions, isDeleted = false, questions = 0
+        actions.onUpdatePin = { _ in
+            switch click {
+            case .duringTheSave, .whileItFails: window.model?.delete(other.id)
+            case .rightAfterIt: Task { window.model?.delete(other.id) }
+            case .rightAfterGivingUp: break
+            }
+            if savingFails { throw NitError.storageFailed("disk full") }
+        }
+        actions.onDeletePin = { _ in
+            try await Task.sleep(for: .milliseconds(50))
+            isDeleted = true
+        }
+        window.confirmDiscard = { _ in
+            questions += 1
+            #expect(isDeleted == (click == .whileItFails))
+            if click == .rightAfterGivingUp { Task { window.model?.delete(other.id) } }
+            return true
+        }
+        let model = SessionReviewModel(
+            session: QASession(id: "s", pins: [edited, other]), directory: URL(fileURLWithPath: "/tmp/s"),
+            totalBytes: 0, groupIssues: false, actions: actions
+        )
+        window.model = model
+        type("A edited", into: \.title, of: edited.id, in: model)
+        #expect(await window.finishEditing() && isDeleted)
+        #expect(model.session.pins.map(\.title) == ["A edited"] && questions == (savingFails ? 1 : 0))
+    }
+
     // MARK: H1
 
     private func narrated(_ segments: [TranscriptSegment], _ pins: [PinItem]) -> QASession {
